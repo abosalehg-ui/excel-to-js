@@ -211,6 +211,22 @@ uiTest('رسائل الحالة تُبنى كنص لا كـHTML', ({ doc, api })
   assertEqual(status.querySelector('code').textContent, 'calculate');
 });
 
+uiTest('انحراف موثّق يُعرض تحذيراً مع النجاح (wildcard في COUNTIF)', ({ doc, api }) => {
+  const status = doc.getElementById('status');
+  doc.getElementById('formula-input').value = '=COUNTIF(A1:A3,"م*")';
+  api.doConvert();
+  assertContains(status.className, 'warn');
+  assertContains(status.textContent, 'نجح التحويل');
+  const w = status.querySelectorAll('bdi.status-warning');
+  assertEqual(w.length, 1, 'تحذير واحد داخل <bdi>');
+  assertContains(w[0].textContent, 'wildcards');
+  // صيغة بلا انحراف ترجع لحالة النجاح العادية
+  doc.getElementById('formula-input').value = '=COUNTIF(A1:A3,"م")';
+  api.doConvert();
+  assertContains(status.className, 'success');
+  assertEqual(status.querySelectorAll('bdi.status-warning').length, 0);
+});
+
 uiTest('بطاقات الأمثلة أزرار حقيقية (وصول بلوحة المفاتيح)', ({ doc }) => {
   const cards = doc.querySelectorAll('.example-card');
   assertEqual(cards.length > 0, true, 'لا توجد بطاقات');

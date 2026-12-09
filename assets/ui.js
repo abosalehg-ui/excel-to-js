@@ -329,7 +329,7 @@
       }
 
       try {
-        const { code, paramNames, usedRanges, usedHelpers } = convertFormula(input, {
+        const { code, paramNames, usedRanges, usedHelpers, warnings } = convertFormula(input, {
           rangeParams: !!($rangeMode && $rangeMode.checked)
         });
         lastCode = code;
@@ -337,7 +337,10 @@
         renderHighlight(input);
         showOutput(code);
         showOutputInfo(paramNames, usedHelpers, usedRanges);
-        showStatus('success', (box) => {
+        // التحويل نجح، لكن انحرافاً موثّقاً يمسّ هذه الصيغة يُعرض معه بلون
+        // تحذيري — "✓" وحدها كانت توحي بمطابقة Excel التامة
+        const warned = warnings && warnings.length > 0;
+        showStatus(warned ? 'warn' : 'success', (box) => {
           box.appendChild(el('strong', '', '✓ نجح التحويل.'));
           box.appendChild(doc.createTextNode(' الدالة '));
           box.appendChild(el('code', '', 'calculate'));
@@ -346,6 +349,13 @@
               ' جاهزة.' + (usedHelpers.length ? ` (مع ${usedHelpers.length} helpers)` : '')
             )
           );
+          if (warned) {
+            for (const w of warnings) {
+              box.appendChild(el('br'));
+              box.appendChild(doc.createTextNode('⚠ '));
+              box.appendChild(el('bdi', 'status-warning', w));
+            }
+          }
         });
       } catch (e) {
         lastCode = '';

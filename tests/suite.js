@@ -267,15 +267,23 @@ test('Generator', 'Binary + → _add (لا دمج نصّي)', () => {
   assertEqual(r.usedHelpers.includes('_add'), true);
 });
 
-test('Generator', 'Comparison = → _eq (بدلالات Excel غير الحساسة للحالة)', () => {
+test('Generator', 'Comparison = → _eqOp (بدلالات Excel غير الحساسة للحالة)', () => {
   const r = generate(parse(tokenize('A1=5')));
-  assertEqual(r.expr, '_eq(a1, 5)');
+  assertEqual(r.expr, '_eqOp(a1, 5)');
+  // _eq تبقى تبعية: _eqOp يغلّفها بحارس الخطأ فقط
   assertEqual(r.usedHelpers.includes('_eq'), true);
 });
 
-test('Generator', 'Comparison <> → !_eq', () => {
+test('Generator', 'Comparison <> → _eqOp(…, true)', () => {
   const r = generate(parse(tokenize('A1<>0')));
-  assertEqual(r.expr, '(!_eq(a1, 0))');
+  assertEqual(r.expr, '_eqOp(a1, 0, true)');
+});
+
+test('Generator', 'المقارنات الترتيبية → _cmp لا عوامل JS الخام', () => {
+  for (const op of ['<', '>', '<=', '>=']) {
+    const r = generate(parse(tokenize(`A1${op}5`)));
+    assertEqual(r.expr, `_cmp(a1, 5, '${op}')`);
+  }
 });
 
 test('Generator', '& → دمج نصي عبر _str', () => {
@@ -1344,6 +1352,141 @@ test('Error propagation', 'رقم عمود حرفي خارج الجدول يُر
     err = e;
   }
   assertEqual(err && err.start, 1);
+});
+
+test('Error propagation', 'المقارنات الترتيبية تمرّر الخطأ — IF لا يختار فرعاً عشوائياً', () => {
+  const t = { b1: 1, c1: 50, b2: 2, c2: 500 };
+  const f = '=IFERROR(IF(VLOOKUP(A1,B1:C2,2,FALSE)>100,"مرتفع","منخفض"),"غير موجود")';
+  assertEqual(runFormula(f, { a1: 9, ...t }), 'غير موجود', 'القيمة المفقودة');
+  assertEqual(runFormula(f, { a1: 2, ...t }), 'مرتفع');
+  assertEqual(runFormula(f, { a1: 1, ...t }), 'منخفض');
+  for (const op of ['<', '>', '<=', '>=', '=', '<>']) {
+    assertEqual(runFormula(`=A1${op}5`, { a1: '#N/A' }), '#N/A', `A1${op}5`);
+    assertEqual(runFormula(`=5${op}A1`, { a1: '#REF!' }), '#REF!', `5${op}A1`);
+  }
+});
+
+// حارس عام: كل دالة تستقبل قيمة خطأ تمرّرها بنوعها. الاستثناءات هي
+// الدوال التي غرضها فحص الخطأ أو العدّ (IFERROR/IS*/COUNT*) فقط
+test('Error propagation', 'مصفوفة: كل دالة × قيمة خطأ = الخطأ نفسه', () => {
+  const E = '#N/A';
+  const cases = [
+    '=IF(A1,1,2)',
+    '=NOT(A1)',
+    '=AND(A1,TRUE)',
+    '=OR(A1,FALSE)',
+    '=SUM(A1,1)',
+    '=ROUND(A1,1)',
+    '=ABS(A1)',
+    '=POWER(A1,2)',
+    '=SQRT(A1)',
+    '=MOD(A1,2)',
+    '=YEAR(A1)',
+    '=MONTH(A1)',
+    '=DAY(A1)',
+    '=EDATE(A1,1)',
+    '=DATEDIF(A1,"2024-01-01","D")',
+    '=A1+1',
+    '=A1*2',
+    '=-A1',
+    '=A1%',
+    '=A1>1',
+    '=A1="x"'
+  ];
+  for (const f of cases) assertEqual(runFormula(f, { a1: E }), E, f);
+  // والاستثناءات تبقى على غرضها
+  assertEqual(runFormula('=ISTEXT(A1)', { a1: E }), false, 'الخطأ ليس نصاً');
+  assertEqual(runFormula('=ISERROR(A1)', { a1: E }), true);
+  assertEqual(runFormula('=IFERROR(A1,"x")', { a1: E }), 'x');
+  for (const e of ['#NULL!', '#SPILL!', '#CALC!']) {
+    assertEqual(runFormula('=ISERROR(A1)', { a1: e }), true, e);
+  }
+});
+
+test('Error propagation', 'INDEX: العمود خارج الجدول #REF! مثل الصف', () => {
+  const v = { a1: 1, b1: 2, a2: 3, b2: 4 };
+  assertEqual(runFormula('=INDEX(A1:B2,1,5)', v), '#REF!');
+  assertEqual(runFormula('=INDEX(A1:B2,1,-1)', v), '#REF!');
+  assertEqual(runFormula('=INDEX(A1:B2,3,1)', v), '#REF!');
+  assertEqual(runFormula('=IFERROR(INDEX(A1:B2,1,5),"x")', v), 'x');
+  assertEqual(runFormula('=INDEX(A1:B2,2,2)', v), 4, 'الحالة السليمة كما هي');
+});
+
+test('Error propagation', 'التواريخ: غير الصالح #VALUE! والبداية بعد النهاية #NUM!', () => {
+  assertEqual(runFormula('=YEAR("x")', {}), '#VALUE!');
+  assertEqual(runFormula('=DATEDIF("bad","2024-01-01","Y")', {}), '#VALUE!');
+  assertEqual(runFormula('=DATEDIF("2024-05-01","2024-01-01","D")', {}), '#NUM!');
+  assertEqual(runFormula('=DATEDIF("2024-01-01","2024-05-01","D")', {}), 121);
+  assertEqual(runFormula('=EDATE("x",1)', {}), '#VALUE!');
+  assertEqual(runFormula('=DAY("2024-03-10")', {}), 10, 'الحالة السليمة كما هي');
+});
+
+/* =========================================================
+   Comparison semantics — < > <= >= بدلالات Excel (3.1.7)
+   ========================================================= */
+test('Comparison semantics', 'الفراغ يُعامَل 0 أو "" في المقارنة الترتيبية', () => {
+  assertEqual(runFormula('=A1<5', {}), true);
+  assertEqual(runFormula('=A1>=0', {}), true);
+  assertEqual(runFormula('=A1<"a"', {}), true);
+  assertEqual(runFormula('=IF(A1>=60,"ناجح","راسب")', {}), 'راسب');
+});
+
+test('Comparison semantics', 'ترتيب الأنواع: رقم < نص < منطقي', () => {
+  assertEqual(runFormula('="a">5', {}), true);
+  assertEqual(runFormula('=A1>1000000', { a1: 'abc' }), true);
+  assertEqual(runFormula('=TRUE>"z"', {}), true);
+  assertEqual(runFormula('=1<TRUE', {}), true);
+});
+
+test('Comparison semantics', 'النصوص غير حساسة لحالة الأحرف، والتواريخ بقيمتها', () => {
+  assertEqual(runFormula('=A1>"b"', { a1: 'Cat' }), true);
+  assertEqual(runFormula('=A1<"B"', { a1: 'apple' }), true);
+  assertEqual(runFormula('="ABC"<="abc"', {}), true);
+  assertEqual(runFormula('=A1<A2', { a1: new Date(2024, 0, 1), a2: new Date(2024, 0, 2) }), true);
+});
+
+test('Comparison semantics', 'COUNTIF الترتيبي: غير حساس للأحرف ولا يطابق إلا نوعه', () => {
+  const v = { a1: 'apple', a2: 'Cat', a3: 'dog', a4: 7 };
+  assertEqual(runFormula('=COUNTIF(A1:A4,">b")', v), 2, 'Cat وdog — والرقم لا يدخل');
+  assertEqual(runFormula('=COUNTIF(A1:A4,">5")', v), 1, 'النصوص لا تدخل الشرط الرقمي');
+  assertEqual(runFormula('=COUNTIF(A1:A3,">=2")', { a1: '3', a2: 1, a3: 2 }), 2);
+});
+
+/* =========================================================
+   Number to text — الرقم في النص بدقة عرض Excel (3.1.7)
+   ========================================================= */
+test('Number to text', 'لا ضجيج فاصلة عائمة في & وCONCATENATE وLEN', () => {
+  assertEqual(runFormula('=A1*1.15&" ر.س"', { a1: 100 }), '115 ر.س');
+  assertEqual(runFormula('=CONCATENATE("الإجمالي: ",A1*0.1)', { a1: 3 }), 'الإجمالي: 0.3');
+  assertEqual(runFormula('=LEN(0.1+0.2)', {}), 3);
+  assertEqual(runFormula('=LEFT(0.1+0.2,3)', {}), '0.3');
+});
+
+test('Number to text', 'الأرقام العادية تبقى كما هي', () => {
+  assertEqual(runFormula('=A1&""', { a1: 42 }), '42');
+  assertEqual(runFormula('=A1&""', { a1: -1.5 }), '-1.5');
+  assertEqual(runFormula('=A1&""', { a1: 123456789012 }), '123456789012');
+  assertEqual(runFormula('=A1&""', { a1: 1e21 }), '1e+21');
+});
+
+test('Excel Semantics', 'SUM: النص الحرفي وسيطاً مباشراً يُحوَّل أو يعطي #VALUE!', () => {
+  assertEqual(runFormula('=SUM("abc")', {}), '#VALUE!');
+  assertEqual(runFormula('=SUM("5",1)', {}), 6);
+  assertEqual(runFormula('=SUM(A1:A2)', { a1: 'abc', a2: 2 }), 2, 'النص داخل النطاق يبقى بقاعدته');
+  assertEqual(
+    convertFormula('=SUM(A1)').usedHelpers.includes('_num'),
+    false,
+    '_num عند الحاجة فقط'
+  );
+});
+
+test('Generator', 'warnings: wildcard في معيار COUNTIF/COUNTIFS', () => {
+  assertEqual(convertFormula('=COUNTIF(A1:A3,"م*")').warnings.length, 1);
+  assertEqual(convertFormula('=COUNTIFS(A1:A3,"a?",B1:B3,">1")').warnings.length, 1);
+  assertEqual(convertFormula('=COUNTIF(A1:A3,"م")').warnings, []);
+  assertEqual(convertFormula('=SUM(1)').warnings, []);
+  // تحذير واحد حتى لو تكرر الانحراف
+  assertEqual(convertFormula('=COUNTIF(A1:A3,"*")+COUNTIF(A1:A3,"?")').warnings.length, 1);
 });
 
 /* =========================================================
