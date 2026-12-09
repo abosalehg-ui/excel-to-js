@@ -17,7 +17,7 @@
    ============================================================ */
   // مصدر حقيقة واحد للإصدار: تذييل الصفحة يقرأه، والاختبارات تطابقه
   // مع package.json
-  const VERSION = '3.1.6';
+  const VERSION = '3.1.7';
 
   const LIMITS = {
     inputLength: 10000, // أقصى طول للصيغة المُدخلة
@@ -383,14 +383,9 @@
     return s;
   };
 
-  // ما تبقى من العوامل الخام — المقارنات الترتيبية فقط؛ الحسابية كلها
-  // تمرّ عبر helpers بدلالات Excel (انظر ARITH_HELPERS)
-  const opMap = {
-    '<': '<',
-    '>': '>',
-    '<=': '<=',
-    '>=': '>='
-  };
+  // المقارنات الترتيبية → _cmp بدلالات Excel (تمرير الخطأ، الفراغ، ترتيب
+  // الأنواع، عدم حساسية الأحرف). لا يبقى عامل واحد بدلالات JS الخام
+  const CMP_OPS = new Set(['<', '>', '<=', '>=']);
 
   // العوامل الحسابية → الـhelper المكافئ. كلها مبنية على _num:
   // الفراغ صفر، الخطأ يمرّ بنوعه، غير الرقمي #VALUE!
@@ -409,7 +404,7 @@
    state بدل الإغلاق الضمني، فحدود المسؤولية تبقى ظاهرة.
 
    state = { rangeParams, cellVar, expandRangeToMatrix, rangeParamName,
-             registerHelper, ctx }
+             registerHelper, warn, ctx }
    ------------------------------------------------------------ */
   function gen(node, state, opts = {}) {
     const needsMatrix = opts.needsMatrix === true;
@@ -475,16 +470,16 @@
           state.registerHelper(h);
           return `${h}(${L}, ${R})`;
         }
-        // = و <> بدلالات Excel: مقارنة النصوص غير حساسة لحالة الأحرف
-        if (node.op === '=') {
-          state.registerHelper('_eq');
-          return `_eq(${L}, ${R})`;
+        // = و <> بدلالات Excel: النصوص غير حساسة لحالة الأحرف، والخطأ يمرّ بنوعه
+        if (node.op === '=' || node.op === '<>') {
+          state.registerHelper('_eqOp');
+          return `_eqOp(${L}, ${R}${node.op === '<>' ? ', true' : ''})`;
         }
-        if (node.op === '<>') {
-          state.registerHelper('_eq');
-          return `(!_eq(${L}, ${R}))`;
+        if (CMP_OPS.has(node.op)) {
+          state.registerHelper('_cmp');
+          return `_cmp(${L}, ${R}, '${node.op}')`;
         }
-        return `(${L} ${opMap[node.op]} ${R})`;
+        throw new Error(`عامل غير معروف: ${node.op}`);
       }
 
       case 'Call': {
@@ -507,6 +502,13 @@
           err.start = node.start;
           err.end = node.end;
           throw err;
+        }
+
+        // تحذيرات وقت التحويل: انحرافات موثّقة يمكن رصدها من الصيغة نفسها،
+        // فتظهر للمستخدم مع النجاح بدل أن يكتشفها في الإنتاج
+        if (fn.warn) {
+          const w = fn.warn(node.args);
+          if (w) state.warn(w);
         }
 
         if (fn.validate) {
@@ -566,6 +568,7 @@
     const usedHelpers = new Set();
     // اسم النطاق المطبَّع → { name, rows, cols }
     const usedRanges = new Map();
+    const warnings = new Set();
     let rangeCellCount = 0;
     let tmpId = 0;
 
@@ -591,6 +594,9 @@
      الأسماء المؤقتة (_v1, _v2, …) فريدة داخل كل عملية توليد فلا تتظلّل.
      ------------------------------------------------------------ */
     const ctx = {
+      // تسجيل helper من داخل الـgenerator حين تتوقف الحاجة إليه على شكل
+      // الوسائط (مثل _num لحرفي نصي في SUM) بدل إضافته لكل استدعاء
+      use: (name) => registerHelper(name),
       once(expr, build) {
         if (SIMPLE_EXPR.test(expr)) return build(expr);
         const v = `_v${++tmpId}`;
@@ -651,6 +657,7 @@
       expandRangeToMatrix,
       rangeParamName,
       registerHelper,
+      warn: (msg) => warnings.add(msg),
       ctx
     });
 
@@ -670,7 +677,8 @@
       expr,
       usedCells: [...usedCells].sort(naturalSort),
       usedRanges: [...usedRanges.values()].sort((x, y) => naturalSort(x.name, y.name)),
-      usedHelpers: helperOrder
+      usedHelpers: helperOrder,
+      warnings: [...warnings]
     };
   }
 
@@ -713,7 +721,7 @@
       throw Object.assign(new Error('لا توجد رموز قابلة للتحليل'), { start: 0, end: input.length });
     }
     const ast = parse(tokens);
-    const { expr, usedCells, usedRanges, usedHelpers } = generate(ast, options);
+    const { expr, usedCells, usedRanges, usedHelpers, warnings } = generate(ast, options);
     const paramNames = [...usedCells, ...usedRanges.map((r) => r.name)];
 
     // حارس أخير: لا نُسلّم للواجهة تعبيراً ضخماً يجمّد التبويب عند العرض
@@ -761,7 +769,7 @@
     lines.push(`  return ${expr};`);
     lines.push(`}`);
 
-    return { code: lines.join('\n'), usedCells, usedRanges, usedHelpers, paramNames };
+    return { code: lines.join('\n'), usedCells, usedRanges, usedHelpers, paramNames, warnings };
   }
 
   NS.VERSION = VERSION;

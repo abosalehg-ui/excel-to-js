@@ -42,6 +42,28 @@
     return null;
   };
 
+  // AND/OR تتشاركان كل شيء إلا طريقة التجميع (every/some): الفراغ داخل
+  // النطاق يُتجاهل، ولا قيمة إطلاقاً = #VALUE!، وأول خطأ يمرّ بنوعه
+  const logicalAgg = (method, desc, jsEquiv) => ({
+    cat: 'logic',
+    desc,
+    jsEquiv,
+    minArgs: 1,
+    maxArgs: Infinity,
+    usesHelpers: ['_firstErr'],
+    generator: (args, ctx) =>
+      ctx.once(
+        `[${args.join(', ')}].flat(Infinity).filter(v => v !== null && v !== undefined)`,
+        (a) => `(${a}.length ? (_firstErr(${a}) ?? ${a}.${method}(v => Boolean(v))) : '#VALUE!')`
+      )
+  });
+
+  // تحذير wildcards: Excel يعامل * و? في معيار COUNTIF كأنماط، والمحوّل
+  // يطابقها حرفياً (انحراف موثّق) — نرصده حين يكون المعيار نصاً حرفياً
+  const WILDCARD_WARNING =
+    'معيار COUNTIF/COUNTIFS فيه * أو ? — المحوّل يطابقهما حرفياً، بينما Excel يعاملهما كـwildcards';
+  const hasWildcard = (node) => node && node.type === 'String' && /[*?]/.test(node.value);
+
   const FUNCTIONS = {
     // ===== المنطقية =====
     IF: {
@@ -51,43 +73,23 @@
       minArgs: 2,
       maxArgs: 3,
       defaults: { 2: 'false' },
-      generator: (args) => {
+      usesHelpers: ['_isError'],
+      // الشرط الخطأ يمرّ بنوعه (Excel)، لا يُعامَل كنص صادق
+      generator: (args, ctx) => {
         const [cond, a, b] = args;
-        return `(${cond} ? ${a} : ${b})`;
+        return ctx.once(cond, (c) => `(_isError(${c}) ? ${c} : ${c} ? ${a} : ${b})`);
       }
     },
-    AND: {
-      cat: 'logic',
-      desc: 'يرجع true لو كل الشروط صحيحة',
-      jsEquiv: 'arr.every(Boolean)',
-      minArgs: 1,
-      maxArgs: Infinity,
-      // الفراغ داخل النطاق يُتجاهل كما في Excel، ولا قيمة إطلاقاً = #VALUE!
-      generator: (args, ctx) =>
-        ctx.once(
-          `[${args.join(', ')}].flat(Infinity).filter(v => v !== null && v !== undefined)`,
-          (a) => `(${a}.length ? ${a}.every(v => Boolean(v)) : '#VALUE!')`
-        )
-    },
-    OR: {
-      cat: 'logic',
-      desc: 'يرجع true لو أحد الشروط صحيح',
-      jsEquiv: 'arr.some(Boolean)',
-      minArgs: 1,
-      maxArgs: Infinity,
-      generator: (args, ctx) =>
-        ctx.once(
-          `[${args.join(', ')}].flat(Infinity).filter(v => v !== null && v !== undefined)`,
-          (a) => `(${a}.length ? ${a}.some(v => Boolean(v)) : '#VALUE!')`
-        )
-    },
+    AND: logicalAgg('every', 'يرجع true لو كل الشروط صحيحة', 'arr.every(Boolean)'),
+    OR: logicalAgg('some', 'يرجع true لو أحد الشروط صحيح', 'arr.some(Boolean)'),
     NOT: {
       cat: 'logic',
       desc: 'يعكس قيمة منطقية',
       jsEquiv: '!a',
       minArgs: 1,
       maxArgs: 1,
-      generator: (args) => `(!${args[0]})`
+      usesHelpers: ['_isError'],
+      generator: (args, ctx) => ctx.once(args[0], (v) => `(_isError(${v}) ? ${v} : !${v})`)
     },
     IFERROR: {
       cat: 'logic',
@@ -110,7 +112,16 @@
       minArgs: 1,
       maxArgs: Infinity,
       usesHelpers: ['_sum'],
-      generator: (args) => `_sum([${args.join(', ')}])`
+      // النص الحرفي وسيطاً مباشراً يُحوَّل رقماً أو #VALUE! (Excel:
+      // ‏SUM("5") = 5 و‏SUM("abc") = #VALUE!)؛ النص داخل نطاق يبقى بقاعدة _sum
+      generator: (args, ctx) => {
+        const parts = args.map((a) => {
+          if (!a.startsWith('"')) return a;
+          ctx.use('_num');
+          return `_num(${a})`;
+        });
+        return `_sum([${parts.join(', ')}])`;
+      }
     },
     AVERAGE: {
       cat: 'math',
@@ -354,6 +365,7 @@
       minArgs: 2,
       maxArgs: 2,
       usesHelpers: ['_countif'],
+      warn: (nodes) => (hasWildcard(nodes[1]) ? WILDCARD_WARNING : null),
       generator: (args) => `_countif(${args[0]}, ${args[1]})`
     },
     COUNTIFS: {
@@ -363,6 +375,8 @@
       minArgs: 2,
       maxArgs: Infinity,
       usesHelpers: ['_countifs'],
+      warn: (nodes) =>
+        nodes.some((n, i) => i % 2 === 1 && hasWildcard(n)) ? WILDCARD_WARNING : null,
       generator: (args) => {
         if (args.length % 2 !== 0) throw new Error('COUNTIFS يحتاج أزواجاً من نطاق وشرط');
         return `_countifs(${args.join(', ')})`;
@@ -451,8 +465,8 @@
       jsEquiv: 'date.getFullYear()',
       minArgs: 1,
       maxArgs: 1,
-      usesHelpers: ['_toDate'],
-      generator: (args) => `_toDate(${args[0]}).getFullYear()`
+      usesHelpers: ['_datePart'],
+      generator: (args) => `_datePart(${args[0]}, 'Y')`
     },
     MONTH: {
       cat: 'date',
@@ -460,8 +474,8 @@
       jsEquiv: 'date.getMonth() + 1',
       minArgs: 1,
       maxArgs: 1,
-      usesHelpers: ['_toDate'],
-      generator: (args) => `(_toDate(${args[0]}).getMonth() + 1)`
+      usesHelpers: ['_datePart'],
+      generator: (args) => `_datePart(${args[0]}, 'M')`
     },
     DAY: {
       cat: 'date',
@@ -469,8 +483,8 @@
       jsEquiv: 'date.getDate()',
       minArgs: 1,
       maxArgs: 1,
-      usesHelpers: ['_toDate'],
-      generator: (args) => `_toDate(${args[0]}).getDate()`
+      usesHelpers: ['_datePart'],
+      generator: (args) => `_datePart(${args[0]}, 'D')`
     },
     DATE: {
       cat: 'date',
@@ -528,7 +542,10 @@
       jsEquiv: 'typeof v === "string"',
       minArgs: 1,
       maxArgs: 1,
-      generator: (args) => `(typeof ${args[0]} === 'string')`
+      usesHelpers: ['_isError'],
+      // قيمة الخطأ ممثَّلة بنص ('#N/A')، لكنها ليست نصاً في Excel
+      generator: (args, ctx) =>
+        ctx.once(args[0], (v) => `(typeof ${v} === 'string' && !_isError(${v}))`)
     },
     ISERROR: {
       cat: 'check',

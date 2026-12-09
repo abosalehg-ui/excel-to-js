@@ -27,6 +27,9 @@
       code: `function _str(v) {
   if (v === null || v === undefined) return '';
   if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';
+  // Excel يعرض الرقم بـ15 خانة معنوية، فلا يظهر ضجيج الفاصلة العائمة
+  // (‏100*1.15 = 114.99999999999999 في JS، و"115" في Excel)
+  if (typeof v === 'number' && isFinite(v)) return String(Number(v.toPrecision(15)));
   return String(v);
 }`
     },
@@ -81,14 +84,19 @@
     // _toDate: توحيد قبول التاريخ — Date كما هي. صيغة التاريخ-فقط
     // "YYYY-MM-DD" تُبنى يدوياً بالتوقيت المحلي: new Date يفسّرها منتصف
     // ليل UTC فتنزاح يوماً كاملاً في المناطق غرب غرينتش
+    // التاريخ غير الصالح يرجع '#VALUE!' (كما في Excel) بدل Invalid Date
+    // التي تنتهي NaN صامتة، وقيمة الخطأ الواردة تمرّ بنوعها
     _toDate: {
+      deps: ['_isError'],
       code: `function _toDate(v) {
-  if (v instanceof Date) return v;
+  if (_isError(v)) return v;
+  if (v instanceof Date) return isNaN(v.getTime()) ? '#VALUE!' : v;
   if (typeof v === 'string') {
     const m = /^\\s*(\\d{4})-(\\d{2})-(\\d{2})\\s*$/.exec(v);
     if (m) return new Date(+m[1], +m[2] - 1, +m[3]);
   }
-  return new Date(v);
+  const d = new Date(v);
+  return isNaN(d.getTime()) ? '#VALUE!' : d;
 }`
     },
 
@@ -105,6 +113,65 @@
     return a.toLowerCase() === b.toLowerCase();
   }
   return a === b;
+}`
+    },
+
+    // _eqOp: العامل = / <> في الصيغة — مثل _eq لكن أول خطأ يمرّ بنوعه.
+    // منفصل عن _eq لأن البحث (VLOOKUP/MATCH) يقارن خلايا قد تحمل أخطاء
+    // ويحتاج جواباً منطقياً لا قيمة خطأ صادقة
+    _eqOp: {
+      deps: ['_eq', '_isError'],
+      code: `function _eqOp(a, b, negate) {
+  if (_isError(a)) return a;
+  if (_isError(b)) return b;
+  return negate ? !_eq(a, b) : _eq(a, b);
+}`
+    },
+
+    // _datePart: استخراج جزء من تاريخ (YEAR/MONTH/DAY) مع تمرير الخطأ
+    _datePart: {
+      deps: ['_toDate'],
+      code: `function _datePart(v, part) {
+  const d = _toDate(v);
+  if (typeof d === 'string') return d;
+  return part === 'Y' ? d.getFullYear() : part === 'M' ? d.getMonth() + 1 : d.getDate();
+}`
+    },
+
+    // _cmp: المقارنات الترتيبية (< > <= >=) بدلالات Excel: أول خطأ يمرّ
+    // بنوعه، والفراغ "صفر" نوع الطرف الآخر كما في _eq، وترتيب الأنواع
+    // رقم < نص < منطقي، والنصوص غير حساسة لحالة الأحرف
+    _cmp: {
+      deps: ['_isError'],
+      code: `function _cmp(a, b, op) {
+  if (_isError(a)) return a;
+  if (_isError(b)) return b;
+  const blankAs = (o) => typeof o === 'number' ? 0 : typeof o === 'boolean' ? false : '';
+  if (a === null || a === undefined) a = blankAs(b);
+  if (b === null || b === undefined) b = blankAs(a);
+  if (a instanceof Date) a = a.getTime();
+  if (b instanceof Date) b = b.getTime();
+  const rank = (v) => typeof v === 'number' ? 0 : typeof v === 'string' ? 1 : 2;
+  let d = rank(a) - rank(b);
+  if (d === 0) {
+    if (typeof a === 'string') {
+      const x = a.toLowerCase(), y = b.toLowerCase();
+      d = x < y ? -1 : x > y ? 1 : 0;
+    } else {
+      d = (a > b) - (a < b);
+    }
+  }
+  return op === '<' ? d < 0 : op === '>' ? d > 0 : op === '<=' ? d <= 0 : d >= 0;
+}`
+    },
+
+    // _firstErr: أول قيمة خطأ بين الوسائط أو undefined — حارس الدوال
+    // المنطقية (IF/NOT/AND/OR) حتى يصل الخطأ لـIFERROR بنوعه
+    _firstErr: {
+      deps: ['_isError'],
+      code: `function _firstErr(arr) {
+  for (const v of arr) if (_isError(v)) return v;
+  return undefined;
 }`
     },
 
@@ -181,7 +248,7 @@
     // المعيار الرقمي — حرفياً أو نصاً رقمياً مثل "5" — يطابق الرقم والنص
     // الرقمي معاً، فـ"5" و"=5" و5 كلها نفس الشرط كما في Excel
     _matchCriteria: {
-      deps: ['_eq'],
+      deps: ['_eq', '_cmp'],
       code: `function _matchCriteria(value, criteria) {
   const blank = value === null || value === undefined || value === '';
   const toNum = (s) => typeof s === 'string' && s.trim() !== '' ? Number(s) : NaN;
@@ -202,14 +269,14 @@
     if (op === '<>') return val !== '';
     return false;
   }
-  switch (op) {
-    case '>':  return value > val;
-    case '<':  return value < val;
-    case '>=': return value >= val;
-    case '<=': return value <= val;
-    case '<>': return !same(value, val);
-    default:   return same(value, val);
-  }
+  if (op === '<>') return !same(value, val);
+  if (op === '=') return same(value, val);
+  // الشرط الترتيبي لا يطابق إلا قيمة من نوعه (رقم مع رقم، نص مع نص)
+  // كما في Excel، والنصوص تُقارن بلا حساسية لحالة الأحرف
+  let v = value;
+  if (typeof val === 'number' && typeof v === 'string') v = toNum(v);
+  if (typeof v !== typeof val || (typeof v === 'number' && isNaN(v))) return false;
+  return _cmp(v, val, op) === true;
 }`
     },
 
@@ -284,9 +351,9 @@
       if (row.length === 1) return row[0];
       return row;
     }
-    return row[colNum - 1];
+    return colNum >= 1 && colNum <= row.length ? row[colNum - 1] : '#REF!';
   }
-  return arr[rowNum - 1];
+  return rowNum >= 1 && rowNum <= arr.length ? arr[rowNum - 1] : '#REF!';
 }`
     },
     // _match: البحث عن موضع قيمة
@@ -323,7 +390,6 @@
     _countifs: {
       deps: ['_matchCriteria'],
       code: `function _countifs(...args) {
-  if (args.length < 2 || args.length % 2 !== 0) return 0;
   const ranges = [], criterias = [];
   for (let i = 0; i < args.length; i += 2) {
     const r = Array.isArray(args[i]) ? args[i].flat(Infinity) : [args[i]];
@@ -351,6 +417,10 @@
       code: `function _datedif(start, end, unit) {
   const s = _toDate(start);
   const e = _toDate(end);
+  if (typeof s === 'string') return s;
+  if (typeof e === 'string') return e;
+  // Excel: تاريخ البداية بعد النهاية = #NUM! لا فرق سالب
+  if (s > e) return '#NUM!';
   const u = String(unit).toUpperCase();
   // فرق الأيام التقويمية عبر UTC — القسمة على فرق التوقيت المحلي
   // تنقص يوماً عند عبور حدود التوقيت الصيفي
@@ -398,7 +468,9 @@
     _edate: {
       deps: ['_toDate'],
       code: `function _edate(start, months) {
-  const d = new Date(_toDate(start).getTime());
+  const s = _toDate(start);
+  if (typeof s === 'string') return s;
+  const d = new Date(s.getTime());
   const targetMonth = d.getMonth() + Number(months);
   const result = new Date(d.getFullYear(), targetMonth, d.getDate());
   if (result.getDate() !== d.getDate()) result.setDate(0);
@@ -409,7 +481,7 @@
     // _isError: فحص قيم الخطأ
     _isError: {
       code: `function _isError(value) {
-  const errStrings = ['#N/A', '#REF!', '#NUM!', '#VALUE!', '#DIV/0!', '#NAME?'];
+  const errStrings = ['#N/A', '#REF!', '#NUM!', '#VALUE!', '#DIV/0!', '#NAME?', '#NULL!', '#SPILL!', '#CALC!'];
   if (typeof value === 'string' && errStrings.includes(value)) return true;
   if (value instanceof Error) return true;
   if (typeof value === 'number' && (isNaN(value) || !isFinite(value))) return true;
